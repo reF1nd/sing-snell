@@ -614,7 +614,7 @@ type serverConn struct {
 	reader  *reader
 
 	access sync.Mutex
-	writer *writer
+	writer atomic.Pointer[writer]
 
 	closeWriteOnce sync.Once
 	closeWriteErr  error
@@ -646,7 +646,7 @@ func (c *serverConn) writeResponse(payload []byte) error {
 	if err != nil {
 		return E.Cause(err, "write reply")
 	}
-	c.writer = w
+	c.writer.Store(w)
 	return nil
 }
 
@@ -677,7 +677,7 @@ func (c *serverConn) writeErrorResponse(code byte, messageText string) error {
 	if err != nil {
 		return E.Cause(err, "write error reply")
 	}
-	c.writer = w
+	c.writer.Store(w)
 	return nil
 }
 
@@ -706,7 +706,7 @@ func (c *serverConn) writeResponseBuffer(buffer *buf.Buffer) error {
 	if err != nil {
 		return E.Cause(err, "write reply")
 	}
-	c.writer = writer
+	c.writer.Store(writer)
 	return nil
 }
 
@@ -719,13 +719,13 @@ func (c *serverConn) ReadBuffer(buffer *buf.Buffer) error {
 }
 
 func (c *serverConn) Write(p []byte) (int, error) {
-	if c.writer != nil {
-		return c.writer.Write(p)
+	if w := c.writer.Load(); w != nil {
+		return w.Write(p)
 	}
 	c.access.Lock()
-	if c.writer != nil {
+	if w := c.writer.Load(); w != nil {
 		c.access.Unlock()
-		return c.writer.Write(p)
+		return w.Write(p)
 	}
 	defer c.access.Unlock()
 	err := c.writeResponse(p)
@@ -736,13 +736,13 @@ func (c *serverConn) Write(p []byte) (int, error) {
 }
 
 func (c *serverConn) WriteBuffer(buffer *buf.Buffer) error {
-	if c.writer != nil {
-		return c.writer.WriteBuffer(buffer)
+	if w := c.writer.Load(); w != nil {
+		return w.WriteBuffer(buffer)
 	}
 	c.access.Lock()
-	if c.writer != nil {
+	if w := c.writer.Load(); w != nil {
 		c.access.Unlock()
-		return c.writer.WriteBuffer(buffer)
+		return w.WriteBuffer(buffer)
 	}
 	defer c.access.Unlock()
 	return c.writeResponseBuffer(buffer)
@@ -763,12 +763,11 @@ type serverVectorisedWriter struct {
 
 func (w *serverVectorisedWriter) WriteVectorised(buffers []*buf.Buffer) error {
 	conn := w.conn
-	if conn.writer != nil {
-		return conn.writer.CreateVectorisedWriterFor(w.upstream).WriteVectorised(buffers)
+	if recordWriter := conn.writer.Load(); recordWriter != nil {
+		return recordWriter.CreateVectorisedWriterFor(w.upstream).WriteVectorised(buffers)
 	}
 	conn.access.Lock()
-	if conn.writer != nil {
-		recordWriter := conn.writer
+	if recordWriter := conn.writer.Load(); recordWriter != nil {
 		conn.access.Unlock()
 		return recordWriter.CreateVectorisedWriterFor(w.upstream).WriteVectorised(buffers)
 	}
@@ -784,7 +783,7 @@ func (w *serverVectorisedWriter) WriteVectorised(buffers []*buf.Buffer) error {
 			return err
 		}
 		if index+1 < len(buffers) {
-			recordWriter := conn.writer
+			recordWriter := conn.writer.Load()
 			conn.access.Unlock()
 			return recordWriter.CreateVectorisedWriterFor(w.upstream).WriteVectorised(buffers[index+1:])
 		}
@@ -799,7 +798,7 @@ func (c *serverConn) CloseWrite() error {
 	c.closeWriteOnce.Do(func() {
 		c.access.Lock()
 		defer c.access.Unlock()
-		if c.writer == nil {
+		if c.writer.Load() == nil {
 			// snell-server v5.0.1: FUN_0013f020 uses the generic network-error
 			// path for command-1 EOF before the first response; UV_EOF maps to
 			// ReplyError 0xff "end of file".
@@ -833,7 +832,7 @@ func (c *serverConn) WaitReadBuffer() (*buf.Buffer, error) {
 }
 
 func (c *serverConn) FrontHeadroom() int {
-	if c.writer == nil {
+	if c.writer.Load() == nil {
 		return 1 + snell.SaltLen + snell.HeaderCipherLen + maxInitialPaddingLen
 	}
 	return snell.HeaderCipherLen
